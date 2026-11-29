@@ -1,7 +1,7 @@
 # Unofficial Dreamer4
 Compact implementation of Dreamer 4.
 
-Please note that Attention Soft Capping is not implemented as no training instability is found. Instead, Scaled Dot-Product Attention is used
+Attention logit soft capping is implemented as in the paper: attention is computed manually (no SDPA) and the pre-softmax logits are squashed with `cap * tanh(logits / cap)` (cap = 50) before masking, in every attention layer including the agent readout.
 
 This default implementation uses RoPE1D(as stated in the paper), as well as the one directional masking for latent tokens in the encoder and decoder. Also, 
 embedding lookup is implemented for continuous action inputs.
@@ -13,7 +13,9 @@ Action inputs are expected to be normalized to [-1, 1]. Discrete action inputs h
 
 This will NOT be any more data efficient than other implementations; it just consists of fewer lines of code.
 
-Action embeddings are interleaved with the latent, not added, as in previous implementations.
+Action embeddings are interleaved with the latent temporally, not added, as in previous implementations. The number of action tokens per timestep (`Sa`) defaults to the latent-token count, so each timestep carries as many action tokens as latents. Each timestep contributes the block `a, z, (t, d)` — action tokens, then latent tokens, then the shortcut signal token — forming the stream `a_1, z_1, (t,d)_1, a_2, z_2, (t,d)_2, ...`. The dynamics model uses the same **block causal** scheme as the tokenizer, with no factorized space/time alternation: every layer is one block-causal attention over the flattened stream. A timestep is internally bidirectional, so `z` reads its own `(t, d)` shortcut signal token, and it reads all earlier timesteps but never a later one. The encoder and decoder are **block causal**, and every layer is one such block — there are no alternating space-only and time-only layers. Each block attends over the flattened frame tokens: a frame is fully bidirectional within itself and reads all earlier frames, never a later one. Within a frame every modality attends every other modality; the only restriction is on the latent tokens, which stay one-directional (in the encoder they read everything, including all patches of their own frame, and nothing else may read them, so the latents are the only place frame content is aggregated; the decoder is the mirror). That restriction is tiled over every frame pair, so it holds across frames as well as within one. The masking modes live in `CausalSTBlock`'s `time_mode` (`per_channel`, `stream_causal`, `block_causal`). The dynamics blocks use a deeper feed-forward than the tokenizer, with one shared weight set across all modalities (`a`, `z`, `(t, d)`, registers).
+
+The agent token is a pure readout: after the backbone, one learned query per timestep cross-attends block-causally over the processed stream to produce the policy features. It never enters the stream, so the world model's predictions are structurally independent of it, while gradients from the policy, value, and reward heads flow through the entire transformer.
 
 Below are the training artifacts:
 

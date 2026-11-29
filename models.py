@@ -72,15 +72,19 @@ class Policy(nn.Module):
         action = action.squeeze(-1)
         return action, logp, dist, dist_act, idx
 class GQA(nn.Module):
-    def __init__(self, embed_dim=16, num_heads=8, dropout=0.1, causal=False,device="cuda"):
+    def __init__(self, embed_dim=16, num_heads=8, dropout=0.1, causal=False, softcap=50.0,
+                 gqa_ratio=2, device="cuda"):
         super().__init__()
         assert embed_dim % num_heads == 0
+        # gqa_ratio = query heads per kv head: 1 -> MHA, num_heads -> MQA
+        assert num_heads % gqa_ratio == 0, f"num_heads={num_heads} not divisible by gqa_ratio={gqa_ratio}"
 
         self.embed_dim = embed_dim
         self.num_heads = num_heads
-        self.num_kv_heads = num_heads//2
+        self.num_kv_heads = num_heads // gqa_ratio
         self.head_dim = embed_dim // num_heads
         self.causal = causal
+        self.softcap = float(softcap)
 
         self.q_proj = nn.Linear(embed_dim, num_heads * self.head_dim, bias=False)
         self.k_proj = nn.Linear(embed_dim, self.num_kv_heads * self.head_dim, bias=False)
@@ -161,36 +165,137 @@ class GQA(nn.Module):
             final_bias = causal_bias if final_bias is None else (final_bias + causal_bias)
 
         # =====================================================
-        # SDPA
+        # MANUAL ATTENTION WITH LOGIT SOFT CAPPING
         # =====================================================
-        out = F.scaled_dot_product_attention(
-            q, k, v,
-            attn_mask=final_bias,
-            dropout_p=self.dropout if self.training else 0.0,
-            is_causal=False,   # IMPORTANT: we already applied causal bias
-            enable_gqa=True,
-        )
+        # grow kv heads to match query heads (GQA)
+        if self.num_kv_heads != self.num_heads:
+            rep = self.num_heads // self.num_kv_heads
+            k = k.repeat_interleave(rep, dim=1)
+            v = v.repeat_interleave(rep, dim=1)
+
+        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        # soft cap the raw logits BEFORE masking so -inf mask entries stay -inf
+        scores = self.softcap * torch.tanh(scores / self.softcap)
+        if final_bias is not None:
+            scores = scores + final_bias
+
+        # a fully masked query row (e.g. the padded action at t=0 in causal
+        # time attention) would softmax to NaN and poison the backward pass;
+        # neutralize such rows before softmax and zero their output, like SDPA
+        dead_row = torch.isinf(scores).all(dim=-1, keepdim=True)
+        scores = scores.masked_fill(dead_row, 0.0)
+        attn = F.softmax(scores, dim=-1)
+        attn = attn.masked_fill(dead_row, 0.0)
+        attn = F.dropout(attn, p=self.dropout, training=self.training)
+        out = torch.matmul(attn, v)
 
         out = out.transpose(1, 2).contiguous().view(B, Tq, D)
         return self.out_proj(out)
 
 
 class CausalSTBlock(nn.Module):
-    def __init__(self, d_model, n_heads, dropout=0.1, time_attn=True, cap_value=50,  device="cuda"):
+    # time_mode selects how the temporal attention layers see the tokens:
+    #   "per_channel"   - each token slot attends causally over its own history
+    #                     only; no cross-channel mixing (axial attention).
+    #   "stream_causal" - flatten the per-timestep blocks into one stream and
+    #                     apply the standard causal mask, so ordering is strict
+    #                     at token granularity (used by the dynamics model).
+    #   "block_causal"  - flatten the blocks and apply a block-causal mask: a
+    #                     token sees every token of its own timestep plus all
+    #                     earlier timesteps, never the future (used by the
+    #                     tokenizer, where frames are bidirectional internally).
+    TIME_MODES = ("per_channel", "stream_causal", "block_causal")
+
+    def __init__(self, d_model, n_heads, dropout=0.1, time_attn=True, cap_value=50,
+                 mlp_layers=3, modality_sizes=None, gqa_ratio=2,
+                 time_mode="per_channel", device=None):
         super().__init__()
+        assert time_mode in self.TIME_MODES, f"unknown time_mode {time_mode!r}"
+        # Encoder/Decoder construct blocks without naming a device; resolve it
+        # the way Dreamer4 does instead of hardcoding cuda, so the modules can
+        # also be built on a CPU-only machine.
+        if device is None:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
         self.time_attn_enabled = time_attn
+        self.time_mode = time_mode
         self.d_model = d_model
         self.ln_space = nn.RMSNorm(d_model)
 
         if not self.time_attn_enabled:
-            self.space_attn = GQA(d_model, n_heads,  dropout, device=device)
+            self.space_attn = GQA(d_model, n_heads,  dropout, softcap=cap_value,
+                                  gqa_ratio=gqa_ratio, device=device)
         else:
-            self.time_attn = GQA(d_model, n_heads,  dropout, causal=True, device=device)
+            # block_causal supplies its own additive bias, so GQA must not add
+            # a token-level tril on top of it.
+            self.time_attn = GQA(d_model, n_heads, dropout,
+                                 causal=(time_mode != "block_causal"),
+                                 softcap=cap_value,
+                                 gqa_ratio=gqa_ratio, device=device)
+        self._bc_cache = None
 
         self.ln_time = nn.RMSNorm(d_model)
-        self.mlp = build_network(d_model, d_model * 2, 3, "SwiGLU", d_model, True)
+        # modality_sizes splits the token dim into groups (e.g. [Sa, Nz, 1, Nr])
+        # that each get their own independent feed-forward; None shares one MLP.
+        self.modality_sizes = list(modality_sizes) if modality_sizes is not None else None
+        if self.modality_sizes is None:
+            self.mlp = build_network(d_model, d_model * 2, mlp_layers, "SwiGLU", d_model, True)
+        else:
+            self.mlps = nn.ModuleList([
+                build_network(d_model, d_model * 2, mlp_layers, "SwiGLU", d_model, True)
+                for _ in self.modality_sizes
+            ])
         self.device = device
         self.to(self.device)
+
+    def _ff(self, x):
+        # x: [B,T,N,D]; token-wise, so modality splitting never mixes tokens
+        if self.modality_sizes is None:
+            return self.mlp(x)
+        assert x.size(2) == sum(self.modality_sizes), (x.size(2), self.modality_sizes)
+        outs, i = [], 0
+        for size, mlp in zip(self.modality_sizes, self.mlps):
+            outs.append(mlp(x[:, :, i:i + size]))
+            i += size
+        return torch.cat(outs, dim=2)
+
+    def _block_causal_bias(self, T, N, device, dtype, modality=None):
+        """
+        Additive bias [T*N, T*N] for the flattened stream with N tokens per
+        timestep: a token attends to every token of its own timestep and of
+        all earlier timesteps, never a later one. Causality is at block
+        granularity, so each timestep stays internally bidirectional. The
+        encoder and decoder stack these blocks exclusively -- there are no
+        separate space-only layers -- so the diagonal block is what gives a
+        frame access to its own content.
+
+        `modality` is an optional [N,N] allow mask (bool, True = allow, or an
+        additive float bias) restricting which token groups may read which. It
+        is tiled over every (query block, key block) pair, so a one-directional
+        modality restriction holds across time as well as within a frame --
+        without it, flattening would let a token read through the restriction
+        simply by attending the same group in an earlier timestep.
+        """
+        sig = None
+        if modality is not None:
+            if modality.dtype == torch.bool:
+                mod_allow = modality
+            else:
+                mod_allow = torch.isfinite(modality)
+            mod_allow = mod_allow.to(device)
+            sig = int(mod_allow.sum().item())
+        key = (T, N, sig)
+        if self._bc_cache is not None and self._bc_cache[0] == key:
+            return self._bc_cache[1].to(device=device, dtype=dtype)
+
+        t_ids = torch.arange(T, device=device).repeat_interleave(N)   # [T*N]
+        allow = t_ids.unsqueeze(1) >= t_ids.unsqueeze(0)              # [T*N,T*N]
+        if modality is not None:
+            assert mod_allow.shape[-2:] == (N, N), (mod_allow.shape, N)
+            allow = allow & mod_allow.repeat(T, T)
+        bias = torch.zeros((T * N, T * N), dtype=dtype, device=device)
+        bias.masked_fill_(~allow, float("-inf"))
+        self._bc_cache = (key, bias)
+        return bias
 
     def forward(
             self,
@@ -223,23 +328,46 @@ class CausalSTBlock(nn.Module):
         # TIME ATTENTION
         # =========================
         if self.time_attn_enabled:
-            x_time = self.ln_time(x).permute(0, 2, 1, 3).reshape(B * N, T, D)
+            if self.time_mode != "per_channel":
+                # Flatten the per-timestep blocks into one stream and attend
+                # over it. "stream_causal" uses GQA's standard causal tril, so
+                # ordering is strict at token granularity. "block_causal"
+                # supplies a block-granular mask instead, leaving each
+                # timestep internally bidirectional while blocking the future.
+                x_time = self.ln_time(x).reshape(B, T * N, D)
 
-            time_kpm = None
-            if token_pad_mask is not None:
-                # token_pad_mask: [B,T,N] -> [B,N,T] -> [B*N, T]
-                time_kpm = token_pad_mask.permute(0, 2, 1).reshape(B * N, T)
+                time_kpm = None
+                if token_pad_mask is not None:
+                    time_kpm = token_pad_mask.reshape(B, T * N)
 
-            # Prefer is_causal=True inside your GQA/attn module if possible; otherwise pass a causal float mask.
-            xt_out = self.time_attn(
-                x_time,
-                attn_mask=None,              # or causal_mask(T) if your impl needs it
-                key_padding_mask=time_kpm,
-            )
+                bias = None
+                if self.time_mode == "block_causal":
+                    mod = mask if (mask is not None and mask.shape[-2:] == (N, N)) else None
+                    bias = self._block_causal_bias(T, N, x.device, x.dtype, modality=mod)
 
-            xt_out = xt_out.reshape(B, N, T, D).permute(0, 2, 1, 3)
+                xt_out = self.time_attn(
+                    x_time,
+                    attn_mask=bias,
+                    key_padding_mask=time_kpm,
+                ).reshape(B, T, N, D)
+            else:
+                # Per-channel independent: each of the N channels attends
+                # causally over its own history only.
+                x_time = self.ln_time(x).permute(0, 2, 1, 3).reshape(B * N, T, D)
+
+                time_kpm = None
+                if token_pad_mask is not None:
+                    # token_pad_mask: [B,T,N] -> [B,N,T] -> [B*N, T]
+                    time_kpm = token_pad_mask.permute(0, 2, 1).reshape(B * N, T)
+
+                xt_out = self.time_attn(
+                    x_time,
+                    attn_mask=None,
+                    key_padding_mask=time_kpm,
+                ).reshape(B, N, T, D).permute(0, 2, 1, 3)
+
             x = x + xt_out
-            x = x + self.mlp(x)
+            x = x + self._ff(x)
             return x.squeeze(2) if x.shape[2] == 1 else x
 
         # =========================
@@ -286,7 +414,7 @@ class CausalSTBlock(nn.Module):
         )[:, :N]  # drop reserved outputs
 
         x = x + xs.reshape(B, T, N, D)
-        x = x + self.mlp(x)
+        x = x + self._ff(x)
         return x.squeeze(2) if x.shape[2] == 1 else x
 class Encoder(nn.Module):
     def __init__(
@@ -304,6 +432,8 @@ class Encoder(nn.Module):
         out_dim: int = 16,     # Dz
         max_T: int = 256,
         num_reserved = 4,
+        gqa_ratio: int = 2,
+        time_mode: str = "block_causal",
         pool: str = "first",      # "mean" or "first"
     ):
         super().__init__()
@@ -323,10 +453,13 @@ class Encoder(nn.Module):
         self.drop = nn.Dropout(dropout)
         self.reserved = nn.Parameter(torch.randn(1, 1, num_reserved, d_model) * 0.02)
         self.num_reserved=num_reserved
+        # Every layer is one block-causal attention over the flattened frame
+        # tokens: no alternating space-only / time-only layers. Each block is
+        # bidirectional within its frame and reads all earlier frames.
         blocks = []
         for i in range(depth):
-            use_time = ((i+1) % time_every == 0)
-            blocks.append(CausalSTBlock(d_model, n_heads, dropout=dropout, time_attn=use_time))
+            blocks.append(CausalSTBlock(d_model, n_heads, dropout=dropout, time_attn=True,
+                                        gqa_ratio=gqa_ratio, time_mode=time_mode))
         self.blocks = nn.ModuleList(blocks)
 
         self.ln_out = nn.RMSNorm(d_model)
@@ -353,19 +486,87 @@ class Encoder(nn.Module):
 
         x = self.drop(x)
         for blk in self.blocks:
-            if blk.time_attn_enabled:
-                x = blk(x, mask=None,)          # no space mask here
-            else:
-                x = blk(x, mask=space_mask)    # modality mask only here
+            # block_causal time layers need the modality mask too, so the
+            # one-directional restriction holds across frames as well
+            x = blk(x, mask=space_mask)
         x = self.ln_out(x[:,:,:self.latent_tokens])  
 
         pre = (self.readout(x))
         ztok = torch.tanh(pre)   # [B,T,Np,Dz]
         return ztok
 
+class ReadoutAttention(nn.Module):
+    """
+    Cross-attention readout: learned query tokens read the processed stream but
+    never write into it, so the backbone's z predictions are structurally
+    unaffected by the agent while gradients from the readout heads flow back
+    through the entire transformer.
+    """
+    def __init__(self, d_model, n_heads, dropout=0.0, softcap=50.0):
+        super().__init__()
+        assert d_model % n_heads == 0
+        self.num_heads = n_heads
+        self.head_dim = d_model // n_heads
+        self.softcap = float(softcap)
+        self.norm_q = nn.RMSNorm(d_model)
+        self.norm_k = nn.RMSNorm(d_model)
+        self.q_proj = nn.Linear(d_model, d_model, bias=False)
+        self.k_proj = nn.Linear(d_model, d_model, bias=False)
+        self.v_proj = nn.Linear(d_model, d_model, bias=False)
+        self.out_proj = nn.Linear(d_model, d_model, bias=False)
+        self.mlp = build_network(d_model, d_model * 2, 3, "SwiGLU", d_model, True)
+        self.dropout = dropout
+
+    def forward(self, q_tok, kv, attn_bias=None, key_padding_mask=None):
+        # q_tok: [B, Tq, D], kv: [B, Tk, D]
+        B, Tq, D = q_tok.shape
+        Tk = kv.shape[1]
+        q = self.q_proj(self.norm_q(q_tok)).view(B, Tq, self.num_heads, self.head_dim).transpose(1, 2)
+        k = self.k_proj(self.norm_k(kv)).view(B, Tk, self.num_heads, self.head_dim).transpose(1, 2)
+        v = self.v_proj(kv).view(B, Tk, self.num_heads, self.head_dim).transpose(1, 2)
+
+        bias = None
+        if attn_bias is not None:
+            bias = attn_bias[None, None].to(dtype=q.dtype, device=q.device)  # [1,1,Tq,Tk]
+        if key_padding_mask is not None:
+            kpm = torch.zeros((B, 1, 1, Tk), dtype=q.dtype, device=q.device)
+            kpm.masked_fill_(key_padding_mask[:, None, None, :], float("-inf"))
+            bias = kpm if bias is None else bias + kpm
+
+        scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(self.head_dim)
+        # soft cap the raw logits BEFORE masking so -inf mask entries stay -inf
+        scores = self.softcap * torch.tanh(scores / self.softcap)
+        if bias is not None:
+            scores = scores + bias
+        # neutralize fully masked query rows before softmax (see GQA.forward)
+        dead_row = torch.isinf(scores).all(dim=-1, keepdim=True)
+        scores = scores.masked_fill(dead_row, 0.0)
+        attn = F.softmax(scores, dim=-1)
+        attn = attn.masked_fill(dead_row, 0.0)
+        attn = F.dropout(attn, p=self.dropout, training=self.training)
+        out = torch.matmul(attn, v)
+
+        out = out.transpose(1, 2).contiguous().view(B, Tq, D)
+        out = q_tok + self.out_proj(out)
+        return out + self.mlp(out)
+
+
 class Dynamics(nn.Module):
     """
     Token-based dynamics with discrete signal embeddings + discrete action embeddings.
+
+    Tokens are temporally interleaved: each timestep contributes the block
+    [a (Sa), z (Nz), (t,d) (1), reserved (Nr)]. Every layer is one block-causal
+    attention over the flattened stream a_1, z_1, (t,d)_1, a_2, ... -- there is
+    no factorized space / time alternation. A timestep is internally
+    bidirectional, so z reads its own (t,d) signal token, and it reads all
+    earlier timesteps but never a later one.
+
+    The agent token is a pure readout: after the backbone, one learned query
+    per timestep cross-attends block-causally over the processed stream to
+    produce the policy features. It never enters the stream, so z predictions
+    cannot depend on it, while readout gradients flow through the entire
+    transformer.
 
     Inputs:
       z_tokens: [B, T, Nz, Dz]
@@ -394,7 +595,10 @@ class Dynamics(nn.Module):
         depth: int = 16,
         time_every: int = 4,
         dropout: float = 0.1,
-        Sa: int = 64,
+        mlp_layers: int = 4,
+        gqa_ratio: int = 2,
+        time_mode: str = "block_causal",
+        Sa: int | None = None,      # action tokens per step; defaults to latent_tokens
         max_T: int = 255,
         use_agent_token: bool = True,
         latent_tokens: int = 32,
@@ -411,7 +615,7 @@ class Dynamics(nn.Module):
         self.max_T = max_T
         self.use_agent_token = use_agent_token
         self.device = device
-        self.Sa = Sa
+        self.Sa = latent_tokens if Sa is None else Sa
         self.Nr = Nr
         self.action_dim = action_dim
         self.action_bins = action_bins
@@ -439,18 +643,26 @@ class Dynamics(nn.Module):
         # --- Action embedding (true lookup, no one-hot materialization) ---
         self.action_embs = nn.Sequential(nn.RMSNorm(act_embed_dim), nn.Linear(act_embed_dim, self.d_model), nn.RMSNorm(d_model))
 
-        # Agent token (learned)
+        # Agent token (learned readout query, one per task)
         self.agent_token = nn.Parameter(0.02 * torch.randn(1, 1, num_tasks, d_model))
+        self.readout_attn = ReadoutAttention(d_model, n_heads, dropout)
 
-        # Blocks
+        # Blocks: deeper feed-forward than the tokenizer, with one shared
+        # weight set across all modalities (a, z, (t,d), reserved).
+        # Every layer is one block-causal attention over the flattened
+        # a, z, (t,d) stream: no factorized space / time alternation. Each
+        # timestep is internally bidirectional, so z reads its own (t,d)
+        # signal token, and reads all earlier timesteps but never a later one.
         blocks = []
         for i in range(depth):
-            use_time = ((i+1) % time_every == (0))
             blocks.append(
                 CausalSTBlock(
                     d_model, n_heads,
                     dropout=dropout,
-                    time_attn=use_time,
+                    time_attn=True,
+                    mlp_layers=mlp_layers,
+                    gqa_ratio=gqa_ratio,
+                    time_mode=time_mode,
                     device=device,
                 )
             )
@@ -460,47 +672,6 @@ class Dynamics(nn.Module):
         self.out = build_network(d_model, 2*d_model, 3, "SwiGLU", Dz)
 
         self.to(device)
-
-    def recover_z(self, out: torch.Tensor):
-        """
-        out: [B,T,Nz+Sa,D] created by interleave_gb_1a
-        returns:
-        a_rec: [B,T,Sa,D]
-        b_rec: [B,T,Nz,D]
-        """
-        Sa = self.Sa
-        B, T, L, D = out.shape
-        assert L % Sa == 0, "Token length must be divisible by Sa"
-        block = L // Sa                 # block = g+1
-        g = block - 1
-        assert g >= 1
-
-        blocks = out.reshape(B, T, Sa, g+1, D)   # [B,T,Sa,g+1,D]
-        z_rec = blocks[:, :, :, :g, :].reshape(B, T, Sa*g, D)  # [B,T,Nz,D]
-       # a_rec = blocks[:, :, :,  g, :]                          # [B,T,Sa,D]
-        return z_rec
-    
-    def interleave_z_a(self, z: torch.Tensor, a: torch.Tensor) -> torch.Tensor:
-        """
-        1 action token per (Nz/Sa) latent tokens
-        z: [B,T,Nz,D]
-        a: [B,T,Sa,D]
-        returns: [B,T,Nz+Sa,D]
-        """
-        B, T, Nz, D = z.shape
-        assert a.shape[0] == B and a.shape[1] == T and a.shape[3] == D
-
-        Sa = a.shape[2]
-        assert Nz % Sa == 0, f"Nz={Nz} must be divisible by Sa={Sa}"
-        g = Nz // Sa
-
-        z_grp = z.reshape(B, T, Sa, g, D)     # [B,T,Sa,g,D]
-        a_grp = a.unsqueeze(3)               # [B,T,Sa,1,D]
-
-        out = torch.cat([z_grp, a_grp], dim=3)  # [B,T,Sa,g+1,D]
-        return out.reshape(B, T, Nz + Sa, D)
-
-
 
     def align_actions(self, actions, T, B):
         if actions.dim() != 3:
@@ -521,56 +692,20 @@ class Dynamics(nn.Module):
         if pad_action_t is None:
             return kpm
         Sa = self.Sa
-        assert Nz % Sa == 0
-        
-        
-        g = Nz // Sa
-        action_pos = torch.arange(Sa, device=device) * (g + 1) + g  # [Sa]
-        #action_pos lives in the first (Nz+Sa) tokens; do NOT include the signal/agent/reserved tail
-        kpm[:, pad_action_t, action_pos] = True
+        # actions occupy the first Sa positions of each timestep's [a, z, (t,d)] block;
+        # do NOT include the signal/agent/reserved tail
+        kpm[:, pad_action_t, :Sa] = True
         return kpm
 
-    def agent_mask(self, S: int, agent_idx: int, device=None, Nr: int = 0, *, dtype=torch.float32):
-        if not (0 <= agent_idx < S):
-            raise ValueError(f"agent_idx={agent_idx} out of range for S={S}")
-        if Nr < 0 or Nr > S:
-            raise ValueError(f"Nr={Nr} must satisfy 0 <= Nr <= S={S}")
-
-        allow = torch.ones((S, S), dtype=torch.bool, device=device)
-
-        # Agent rule: others cannot read agent; agent reads everyone
-        allow[:, agent_idx] = False
-        allow[agent_idx, :] = True
-        allow[agent_idx, agent_idx] = True
-
-        # Reserved rule: reserved can read everyone EXCEPT agent
-        if Nr > 0:
-            rs = S - Nr  # start index of reserved tokens
-            allow[rs:, agent_idx] = False  # reserved queries can't read agent
-
-        # Convert allow-mask -> additive bias (0 keep, -inf block)
-        attn_bias = torch.zeros((S, S), dtype=dtype, device=device)
-        attn_bias.masked_fill_(~allow, float("-inf"))
-
-        # Optional sanity checks (safe ones)
-        assert attn_bias.shape == (S, S)
-        assert torch.isfinite(attn_bias[allow]).all()
-
-        return attn_bias
-
-                                # Forwar
-    # -----------------------------
-# -----------------------------
     def forward(
         self,
         z_tokens: torch.Tensor,                 # [B, T, Nz, Dz]
         actions: torch.Tensor | None,           # [B, T-1, A] or [B, T, A]
         signals: torch.Tensor,                  # [B, T, Nz, 2] (level_idx, step_idx)
         policy_tok_in: torch.Tensor | None = None,  # [1,1,1,D] or [B,1,1,D] or [B,T,1,D]
-        detach_agent: bool = False,
         last_z=None,
         task_id=0,
-    ):  
+    ):
 
         assert (actions.size(1) == z_tokens.size(1) - 1) or ( actions.size(1) == z_tokens.size(1) )
         device = z_tokens.device
@@ -580,7 +715,6 @@ class Dynamics(nn.Module):
             z_tokens = torch.cat([z_tokens, last_z], dim=1)
 
         B, T, Nz_in, Dz = z_tokens.shape
-        z_tokens = z_tokens.reshape(B,T,self.Nz, self.Dz)
         if signals.size(1) != T:
             raise ValueError(f"signals has T={signals.size(1)} but z_tokens has T={T}.")
 
@@ -608,68 +742,74 @@ class Dynamics(nn.Module):
 
         z_inp = self.z_proj(z_tokens)
 
-        # Interleave z + a, then append signal token
-        x = self.interleave_z_a(z_inp, a_tokens )                 # x: [B,T,?,D]
-        Nmain = x.size(2)
+        # Temporal interleaving: each timestep contributes the block [a, z, (t,d)].
+        # Time layers attend per channel independently and causally; space
+        # layers mix the channels bidirectionally within each timestep.
+        x = torch.cat([a_tokens, z_inp], dim=2)                  # [B,T,Sa+Nz,D]
         x = torch.cat([x, self.sig_proj(lev_feat + step_feat).unsqueeze(-2)], dim=2)
         token_pad_mask = self.make_kpm_for_actions(B, T, S=x.size(2), Nz=Nz_in, pad_action_t=0, device=device)
-        pad_extra = torch.zeros(B, T, 1 + self.Nr, dtype=torch.bool, device=device)
-        token_pad_mask_aug = torch.cat([token_pad_mask, pad_extra], dim=2)  # [B,T,Nmain+1+Nr]
-        agent = None
-        if policy_tok_in is not None:
-            ag = policy_tok_in
-            if ag.size(0) == 1 and B > 1: ag = ag.expand(B, -1, -1, -1)
-            if ag.size(1) == 1 and T > 1: ag = ag.expand(B, T, -1, -1)
-            if ag.size(2) != 1:
-                raise ValueError("policy_tok_in token dim must be 1 at dim=2")
-            agent = ag
-            agent_in = agent.detach() if detach_agent else agent
-        elif self.use_agent_token:
-            assert task_id < self.num_task
-            agent = self.agent_token[:, :, task_id].expand(B, T, 1, self.d_model)
-            agent_in = agent.detach() if detach_agent else agent
+        pad_extra = torch.zeros(B, T, self.Nr, dtype=torch.bool, device=device)
+        token_pad_mask_aug = torch.cat([token_pad_mask, pad_extra], dim=2)  # [B,T,S]
 
-        agent_idx = x.size(2)
-        reserved  = self.reserved.expand(B, T, self.Nr, -1)
-
-        x_aug = torch.cat([x, agent_in, reserved], dim=2)
+        reserved = self.reserved.expand(B, T, self.Nr, -1)
+        x_aug = torch.cat([x, reserved], dim=2)
+        S = x_aug.size(2)
 
         for blk in self.blocks:
-            S = x_aug.size(2)
-            tok_mask = self.agent_mask(S, agent_idx, device=device, Nr=self.Nr)  # keep agent mask
+            x_aug = blk(x_aug, token_pad_mask=token_pad_mask_aug)
 
-            if blk.time_attn_enabled:
-                x_aug = blk(x_aug, token_pad_mask=token_pad_mask_aug, agent_idx=agent_idx)
-            else:
-                x_aug = blk(x_aug, token_pad_mask=token_pad_mask_aug, mask=tok_mask, agent_idx=agent_idx)
+        # ---- agent readout ----
+        # One learned query per timestep cross-attends block-causally over the
+        # processed stream. The agent never enters the stream, so the backbone's
+        # z predictions cannot depend on it, while gradients from the readout
+        # heads flow through the entire transformer.
+        if policy_tok_in is not None:
+            q = policy_tok_in
+            if q.size(0) == 1 and B > 1: q = q.expand(B, -1, -1, -1)
+            if q.size(1) == 1 and T > 1: q = q.expand(B, T, -1, -1)
+            if q.size(2) != 1:
+                raise ValueError("policy_tok_in token dim must be 1 at dim=2")
+            q = q[:, :, 0]                                            # [B,T,D]
+        else:
+            assert task_id < self.num_task
+            q = self.agent_token[:, :, task_id].expand(B, T, self.d_model)
 
-        agent = x_aug[:, :, agent_idx:agent_idx+1, :]
-        x     = x_aug[:, :, :agent_idx, :]
-        agent_out_bt = agent[:, :, 0, :]
+        stream = x_aug.reshape(B, T * S, self.d_model)
+        stream_kpm = token_pad_mask_aug.reshape(B, T * S)
+        t_k = torch.arange(T, device=device).repeat_interleave(S)     # [T*S]
+        readout_bias = torch.zeros((T, T * S), dtype=x_aug.dtype, device=device)
+        readout_bias.masked_fill_(
+            torch.arange(T, device=device).unsqueeze(1) < t_k.unsqueeze(0), float("-inf")
+        )
+        policy_feat = self.readout_attn(q, stream, attn_bias=readout_bias,
+                                        key_padding_mask=stream_kpm)  # [B,T,D]
 
+        # z tokens sit at positions [Sa, Sa+Nz) of every timestep block
+        hist = x_aug[:, :, self.Sa:self.Sa + Nz_in, :]
 
-        hist = self.recover_z(x[:,:,:Nmain])     
-
-        hist = hist.reshape(B, T*self.Nz, self.d_model)     # [B,T*Nz,D]
+        hist = hist.reshape(B, T*Nz_in, self.d_model)       # [B,T*Nz,D]
         z = self.out(hist)                              # [B,T*Nz,Dz]
-        z_pred = z.view(B, T, Nz_in, Dz)            # [B,T,Nz,Dz]                        # [B,T,Nz,D]
+        z_pred = z.view(B, T, Nz_in, Dz)            # [B,T,Nz,Dz]
 
-        policy_feat = agent_out_bt if agent_out_bt is not None else None
         return z_pred, policy_feat
 
 
 
 class Dreamer4(nn.Module):
-    def __init__(self,agent_id, ch=3, h=96, w=96, patch = 16, latent_tokens=32, z_dim=16, action_dim=2, latent_dim=512, 
-                 rep_depth = 8, rep_d_model=256, dyn_d_model=256, num_heads=8, dropout=0.1, k_max=8, mtp=8, action_low = -1, action_high = 1,
+    # Default sizes: ~430M tokenizer (encoder+decoder at d=1024, depth 12)
+    # + 1.56B dynamics (d=1024, depth 16, 4-layer per-modality MLPs),
+    # ~1.99B world model total.
+    def __init__(self,agent_id, ch=3, h=96, w=96, patch = 16, latent_tokens=32, z_dim=16, action_dim=2, latent_dim=512,
+                 rep_depth = 12, rep_d_model=1024, dyn_d_model=1024, dyn_depth=16, num_heads=16, gqa_ratio=2, dropout=0.1, k_max=8, mtp=8, action_low = -1, action_high = 1,
                  policy_bins = 100, reward_bins = 100, pretrain=False, reward_clamp=6,level_vocab = 16, level_embed_dim = 16,
-                 batch_lens = (45, 65), batch_size=16, accum=1, max_imag_len=128, ckpt=None, rep_lr=1e-4, rep_decay=1e-3,Sa = 64,eval_context_len=15,
+                 batch_lens = (45, 65), batch_size=16, accum=1, max_imag_len=128, ckpt=None, rep_lr=1e-4, rep_decay=1e-3,Sa = None,eval_context_len=15,
                  dyn_lr=1e-4, dyn_decay=1e-3, policy_lr=1e-4, policy_decay=1e-3, num_tasks=30, task_id = 0, Nr = 4,lambda_=0.8, symlog_for_reward=True, symlog_for_value=True,
                 kmax_prob=0.1):
         super(Dreamer4, self).__init__()
         self.encoder =  Encoder(img_channels=ch, h=h, w=w, patch=patch, d_model=rep_d_model,
                                 n_heads=num_heads, depth=rep_depth, latent_tokens=latent_tokens, time_every=2,
-                                out_dim=z_dim, dropout=dropout, max_T=max_imag_len, num_reserved=Nr)
+                                out_dim=z_dim, dropout=dropout, max_T=max_imag_len, num_reserved=Nr,
+                                gqa_ratio=gqa_ratio)
         self.ema = 0.98
         self.device="cuda" if torch.cuda.is_available() else "cpu"
         self.pretrain = False
@@ -681,7 +821,8 @@ class Dreamer4(nn.Module):
 
         self.lambda_=lambda_
         self.decoder = Decoder(img_channels=ch, w = w, h=h, patch=patch, z_dim=z_dim, d_model=rep_d_model, n_heads=num_heads,
-                               depth=rep_depth, latent_tokens=latent_tokens, time_every=2, dropout=dropout, max_T=max_imag_len, num_reserved=Nr)
+                               depth=rep_depth, latent_tokens=latent_tokens, time_every=2, dropout=dropout, max_T=max_imag_len, num_reserved=Nr,
+                               gqa_ratio=gqa_ratio)
         self.imagination_steps = max_imag_len - 1
         self.rminv = -reward_clamp
         self.rmaxv = reward_clamp
@@ -732,8 +873,10 @@ class Dreamer4(nn.Module):
             n_heads=num_heads,
             action_dim =action_dim,
             d_model=dyn_d_model,
-            Sa = Sa, 
-            Nr = Nr, 
+            depth=dyn_depth,
+            gqa_ratio=gqa_ratio,
+            Sa = Sa,
+            Nr = Nr,
             max_T = max_imag_len,
             num_tasks=num_tasks,
             time_every=4,
@@ -951,7 +1094,7 @@ class Dreamer4(nn.Module):
             packed = torch.cat([z_prev, z], dim=1)
 
             x1_hat = self.transformer(
-                packed, actions[:,:], sigs, detach_agent=False, task_id=self.task_id
+                packed, actions[:,:], sigs, task_id=self.task_id
             )[0][:, -1:]
 
             v = (x1_hat - z) / max(1e-5, 1.0 - tau)
@@ -1143,7 +1286,6 @@ class Dreamer4(nn.Module):
                             actions[:,:i], 
                             signals=self.make_signals_indices(B,z_act.size(1), 1, N, N-1), 
                             task_id=self.task_id,
-                            detach_agent=False
                         )
                     z_list.append(z_last[:,-1:])
                     h_list.append(policy_feat[:,-1:])
@@ -1162,7 +1304,6 @@ class Dreamer4(nn.Module):
                             a_exec[:,:], 
                             signals=self.make_signals_indices(B,z_act.size(1), 1, N, N-1), 
                             task_id=self.task_id,
-                            detach_agent=True
                         )
                 elif random or (not eval_ and forced):
 
@@ -1182,7 +1323,6 @@ class Dreamer4(nn.Module):
                         z_inp, 
                         curr_actions, 
                         signals=self.make_signals_indices(B, T_curr, 1, N, N-1), 
-                        detach_agent=detach,
                         task_id=self.task_id
                     )
 
@@ -1417,15 +1557,6 @@ class Dreamer4(nn.Module):
 
         return act_loss, rew_loss, term_loss
 
-    def unfreeze_agent_token(self):
-    
-        self.transformer.agent_token.requires_grad_(True)
-
-    def freeze_agent_token(self):
-        for p in self.transformer.parameters():
-            p.requires_grad_(True)
-        self.transformer.agent_token.requires_grad_(False)
-
     def train_step(self, logger,buffer, model=False, policy=False, train_reward=False):
         self.transformer.train()
         epoch_loss = 0.0
@@ -1492,11 +1623,9 @@ class Dreamer4(nn.Module):
                         # This ensures s_{t+1} has the same embedding whether it's looked at as "current" or "next"
                 z_t = self.encoder(full_sequence, ).detach()
                         # Split into current and next steps
-                self.freeze_agent_token()
                 kl_loss, psnr = self.shortcut_forcing( z_t, actions)
                 kl = kl_loss.detach().item()
-                dyn_loss = kl_loss 
-                self.unfreeze_agent_token()
+                dyn_loss = kl_loss
                 if train_reward or policy:
                     pass
                 else:                        # Scale the loss before backward
@@ -1513,9 +1642,8 @@ class Dreamer4(nn.Module):
                 clean_latents = self.encoder(states).detach()
                 B, T, Nz, _ = clean_latents.shape
                 
-                noised = self.mix_tau_ctx(clean_latents) 
-                
-                self.unfreeze_agent_token()
+                noised = self.mix_tau_ctx(clean_latents)
+
                 N = self.shortcut_kmax
                 h_with_grad = self.transformer(noised, actions[:,:-1], signals=self.make_signals_indices(B, noised.size(1), 1, N, N-1))[1]
             
@@ -1702,6 +1830,8 @@ class Decoder(nn.Module):
         max_T: int = 256,
         output_range: str = "0_1",
         num_reserved = 4,
+        gqa_ratio: int = 2,
+        time_mode: str = "block_causal",
     ):
         super().__init__()
         assert (h % patch == 0) and (w % patch == 0)
@@ -1726,10 +1856,13 @@ class Decoder(nn.Module):
         self.z_to_latents = nn.Linear(z_dim, latent_tokens * d_model)
         self.z_tok_proj   = nn.Linear(z_dim, d_model)
         self.drop = nn.Dropout(dropout)
+        # Every layer is one block-causal attention over the flattened frame
+        # tokens: no alternating space-only / time-only layers. Each block is
+        # bidirectional within its frame and reads all earlier frames.
         blocks = []
         for i in range(depth):
-            use_time = ((i+1) % time_every == 0)
-            blocks.append(CausalSTBlock(d_model, n_heads, dropout=dropout, time_attn=use_time))
+            blocks.append(CausalSTBlock(d_model, n_heads, dropout=dropout, time_attn=True,
+                                        gqa_ratio=gqa_ratio, time_mode=time_mode))
         self.blocks = nn.ModuleList(blocks)
         self.ln_out = nn.RMSNorm(d_model)
         self.to_patch = nn.Linear(d_model, img_channels * patch * patch)
@@ -1766,10 +1899,9 @@ class Decoder(nn.Module):
 
         # ---- transformer ----
         for blk in self.blocks:
-            if blk.time_attn_enabled:
-                x = blk(x)          # no space mask here
-            else:
-                x = blk(x,  mask=space_mask)    # modality mask only here
+            # block_causal time layers need the modality mask too, so the
+            # one-directional restriction holds across frames as well
+            x = blk(x, mask=space_mask)
         x = self.ln_out(x)
 
         # ---- decode ONLY patch tokens ----
